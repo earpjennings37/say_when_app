@@ -43,8 +43,12 @@ docker run --rm -p 8080:8080 say-when-app:local
 | `/version` | Image version (`APP_VERSION` build arg) | ✅ |
 | `/chores`, `/chores/{id}` | The chore list and each chore's photo rules | ✅ |
 | `/docs`, `/openapi.json` | FastAPI's interactive docs | ✅ |
+| `/c/{chore_id}?exp=…&sig=…` | Signed, expiring chore link a phone opens from email. Bad signature `403`, expired `410`. | ✅ |
 | `/metrics` | Prometheus counters | ❌ scraped from the Service directly |
 | `/admin/status` | Confirms the app received its secret. Needs the `X-Admin-Token` header. | ❌ in-cluster only |
+| `POST /admin/links` | Mints a signed chore link (`chore_id`, `ttl_minutes`, max 7 days). Needs the `X-Admin-Token` header. | ❌ in-cluster only |
+
+In the cluster the public paths are served at `https://cleanup.im-your-huckleberry.com` through an NLB and Envoy Gateway (HTTP redirects to HTTPS, 60 requests/minute limit). See [say_when_git_ops](https://github.com/earpjennings37/say_when_git_ops).
 
 ## Admin token
 
@@ -70,6 +74,22 @@ curl -H 'X-Admin-Token: local-token' http://localhost:8080/admin/status
 ```
 
 To rotate it in the cluster, bump `secret_string_wo_version` in `say_when_infra/app-secrets.tf` and apply. External Secrets picks up the new value within about a minute.
+
+## Signed chore links
+
+The emailed link for a chore is `/c/{chore_id}?exp=<unix time>&sig=<HMAC-SHA256 of "chore_id.exp">`, signed with `link_signing_key` from the same Secrets Manager secret (mounted at `/etc/say-when/secrets/link_signing_key`, override with `LINK_KEY_FILE`).
+
+- Changing the chore or the expiry breaks the signature (`403`). A valid but old link returns `410`. No key file returns `503`.
+- The signature is checked before the expiry, in constant time.
+- The key is reread on every request, and every rebuild generates a new one, so old links stop working.
+
+```bash
+echo -n k3y > /tmp/link_signing_key
+LINK_KEY_FILE=/tmp/link_signing_key ADMIN_TOKEN_FILE=/tmp/admin_token \
+  python -m uvicorn app.main:app --port 8080
+curl -s -X POST -H 'X-Admin-Token: local-token' -H 'Content-Type: application/json' \
+  -d '{"chore_id":"rake-leaves","ttl_minutes":60}' http://localhost:8080/admin/links
+```
 
 ## How images are built
 
