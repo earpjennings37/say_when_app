@@ -1,17 +1,24 @@
-"""Say When cleanup app: Fall Cleaning #1 skeleton.
+"""Say When cleanup app.
 
-Serves the chore list and its photo rules, plus health and Prometheus
-metrics endpoints. Photo checking arrives in Fall #6.
+Serves the chore list and its photo rules, health and Prometheus metrics,
+signed chore links (Fall #4) and direct-to-S3 photo uploads (Fall #5).
+Photo checking arrives in Fall #6.
 """
 
 import hashlib
 import hmac
+import html
 import os
 import time
+import uuid
+from functools import lru_cache
 from pathlib import Path
 
+import boto3
 import yaml
+from botocore.config import Config
 from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi.responses import HTMLResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
 from pydantic import BaseModel, Field
 
@@ -154,14 +161,14 @@ def create_link(req: LinkRequest, x_admin_token: str | None = Header(default=Non
     sig = sign_link(req.chore_id, exp, key)
     return {
         "url": f"{PUBLIC_BASE_URL}/c/{req.chore_id}?exp={exp}&sig={sig}",
+        "upload_page": f"{PUBLIC_BASE_URL}/c/{req.chore_id}/upload?exp={exp}&sig={sig}",
         "expires_at": exp,
     }
 
 
-@app.get("/c/{chore_id}")
-def open_link(chore_id: str, exp: int, sig: str) -> dict:
-    """What a phone opens from the email. Signature first, then expiry."""
-    REQUESTS.labels(endpoint="link").inc()
+def verify_link(chore_id: str, exp: int, sig: str) -> dict:
+    """Check a signed link and return its chore. Signature first, then expiry.
+    Every /c/ endpoint goes through here, so they all fail the same way."""
     key = read_link_key()
     if key is None:
         raise HTTPException(status_code=503, detail="Links are not configured")
@@ -171,5 +178,163 @@ def open_link(chore_id: str, exp: int, sig: str) -> dict:
         raise HTTPException(status_code=410, detail="This link has expired")
     for chore in load_chores()["chores"]:
         if chore["id"] == chore_id:
-            return {"chore": chore, "expires_at": exp}
+            return chore
     raise HTTPException(status_code=404, detail=f"No chore called '{chore_id}'")
+
+
+@app.get("/c/{chore_id}")
+def open_link(chore_id: str, exp: int, sig: str) -> dict:
+    """What a phone opens from the email."""
+    REQUESTS.labels(endpoint="link").inc()
+    chore = verify_link(chore_id, exp, sig)
+    return {"chore": chore, "expires_at": exp}
+
+
+# ---------- Photo uploads (Fall #5) ----------
+#
+# The app never touches the photo. It signs a presigned POST (5 minutes,
+# one exact key, images only, 10 MB max) and the phone uploads straight
+# to S3. The bucket's ObjectCreated event then lands in SQS for Fall #6.
+#
+# Credentials: the Pod Identity association (say_when_infra app-photos.tf)
+# lets boto3 fetch short-lived keys from the agent. Those keys can only
+# s3:PutObject under photos/, so a signed POST can't do anything else.
+#
+# Sources:
+# https://boto3.amazonaws.com/v1/documentation/api/latest/guide/s3-presigned-urls.html
+# https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
+
+PHOTO_PREFIX = "photos/"
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+UPLOAD_URL_TTL_SECONDS = 300
+ALLOWED_PHOTO_TYPES = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/heic": "heic",
+    "image/webp": "webp",
+}
+
+
+@lru_cache(maxsize=1)
+def s3_client():
+    """One client per process. boto3 refreshes Pod Identity credentials on
+    its own. Signing is local math: no network call to S3."""
+    return boto3.client(
+        "s3",
+        region_name=os.environ.get("AWS_REGION", "us-east-1"),
+        config=Config(signature_version="s3v4"),
+    )
+
+
+class UploadRequest(BaseModel):
+    content_type: str
+
+
+@app.post("/c/{chore_id}/upload-url")
+def create_upload_url(chore_id: str, exp: int, sig: str, req: UploadRequest) -> dict:
+    """Hand the phone a one-time, 5-minute permission slip for one photo."""
+    REQUESTS.labels(endpoint="upload_url").inc()
+    verify_link(chore_id, exp, sig)
+    bucket = os.environ.get("PHOTO_BUCKET")
+    if not bucket:
+        raise HTTPException(status_code=503, detail="Uploads are not configured")
+    ext = ALLOWED_PHOTO_TYPES.get(req.content_type)
+    if ext is None:
+        raise HTTPException(status_code=415, detail="Only JPEG, PNG, HEIC or WebP photos")
+
+    # The server picks the key, so the phone can't choose where it writes.
+    key = f"{PHOTO_PREFIX}{chore_id}/{uuid.uuid4()}.{ext}"
+    post = s3_client().generate_presigned_post(
+        Bucket=bucket,
+        Key=key,
+        Fields={"Content-Type": req.content_type},
+        Conditions=[
+            {"Content-Type": req.content_type},
+            ["content-length-range", 1, MAX_PHOTO_BYTES],
+        ],
+        ExpiresIn=UPLOAD_URL_TTL_SECONDS,
+    )
+    return {
+        "url": post["url"],
+        "fields": post["fields"],
+        "key": key,
+        "expires_in": UPLOAD_URL_TTL_SECONDS,
+    }
+
+
+# The page is plain HTML + a few lines of JS. No framework, no CDN.
+# Placeholders are replaced with str.replace, so CSS/JS braces are safe.
+UPLOAD_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Say When: upload a photo</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 28rem; margin: 2rem auto; padding: 0 1rem; }
+  button { font-size: 1.1rem; padding: .6rem 1.2rem; }
+  #status { margin-top: 1rem; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>{{CHORE_NAME}}</h1>
+<p>Snap a photo of the finished chore.</p>
+<p><input id="photo" type="file" accept="image/*" capture="environment"></p>
+<p><button id="send">Upload</button></p>
+<p id="status"></p>
+<script>
+const MAX_BYTES = {{MAX_BYTES}};
+const statusEl = document.getElementById("status");
+
+document.getElementById("send").addEventListener("click", async () => {
+  const file = document.getElementById("photo").files[0];
+  if (!file) { statusEl.textContent = "Pick a photo first."; return; }
+  if (file.size > MAX_BYTES) { statusEl.textContent = "That photo is over 10 MB."; return; }
+
+  // 1. Ask the app for a permission slip (same signed link, /upload -> /upload-url).
+  statusEl.textContent = "Getting an upload slot...";
+  const slot = await fetch(location.pathname + "-url" + location.search, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content_type: file.type }),
+  });
+  if (!slot.ok) { statusEl.textContent = "Can't upload (" + slot.status + ")."; return; }
+  const { url, fields } = await slot.json();
+
+  // 2. Send the photo straight to S3. The file field must come last.
+  const form = new FormData();
+  for (const [name, value] of Object.entries(fields)) form.append(name, value);
+  form.append("file", file);
+  statusEl.textContent = "Uploading...";
+  const sent = await fetch(url, { method: "POST", body: form });
+  statusEl.textContent = sent.ok ? "Done! Photo received." : "Upload failed (" + sent.status + ").";
+});
+</script>
+</body>
+</html>
+"""
+
+UPLOAD_PAGE_HEADERS = {
+    # The link's signature is in the URL: don't cache it or leak it.
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    # Only this app and S3 may be contacted from the page.
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "connect-src 'self' https://*.amazonaws.com; form-action 'none'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    ),
+}
+
+
+@app.get("/c/{chore_id}/upload", response_class=HTMLResponse)
+def upload_page(chore_id: str, exp: int, sig: str) -> HTMLResponse:
+    """The page a phone opens to send its photo."""
+    REQUESTS.labels(endpoint="upload_page").inc()
+    chore = verify_link(chore_id, exp, sig)
+    page = (
+        UPLOAD_PAGE
+        .replace("{{CHORE_NAME}}", html.escape(chore["name"]))
+        .replace("{{MAX_BYTES}}", str(MAX_PHOTO_BYTES))
+    )
+    return HTMLResponse(page, headers=UPLOAD_PAGE_HEADERS)
