@@ -126,3 +126,77 @@ def test_minting_unknown_chore_is_404(monkeypatch, tmp_path):
     r = client.post("/admin/links", json={"chore_id": "shovel-snow"},
                     headers={"X-Admin-Token": "adm1n"})
     assert r.status_code == 404
+
+
+# ---------- Photo uploads (Fall #5) ----------
+import base64
+import json
+
+import pytest
+
+from app.main import MAX_PHOTO_BYTES, s3_client
+
+
+@pytest.fixture
+def fake_aws(monkeypatch):
+    """Fake keys are enough: signing a presigned POST never calls AWS."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("PHOTO_BUCKET", "say-when-test-photos")
+    s3_client.cache_clear()
+    yield
+    s3_client.cache_clear()
+
+
+def _signed(chore_id="rake-leaves", key="k3y"):
+    exp = int(time.time()) + 600
+    return f"exp={exp}&sig={sign_link(chore_id, exp, key)}"
+
+
+def test_upload_page_needs_a_valid_link(monkeypatch, tmp_path):
+    _secrets(monkeypatch, tmp_path)
+    assert client.get("/c/rake-leaves/upload?exp=9999999999&sig=nope").status_code == 403
+    r = client.get(f"/c/rake-leaves/upload?{_signed()}")
+    assert r.status_code == 200
+    assert "Rake leaves" in r.text
+    assert r.headers["referrer-policy"] == "no-referrer"
+    assert r.headers["cache-control"] == "no-store"
+
+
+def test_upload_url_not_configured_is_503(monkeypatch, tmp_path):
+    _secrets(monkeypatch, tmp_path)
+    monkeypatch.delenv("PHOTO_BUCKET", raising=False)
+    r = client.post(f"/c/rake-leaves/upload-url?{_signed()}", json={"content_type": "image/jpeg"})
+    assert r.status_code == 503
+
+
+def test_upload_url_needs_a_valid_link(monkeypatch, tmp_path, fake_aws):
+    _secrets(monkeypatch, tmp_path)
+    r = client.post(f"/c/last-mow/upload-url?{_signed('rake-leaves')}",
+                    json={"content_type": "image/jpeg"})
+    assert r.status_code == 403  # signature was for another chore
+
+
+def test_upload_url_rejects_non_images(monkeypatch, tmp_path, fake_aws):
+    _secrets(monkeypatch, tmp_path)
+    r = client.post(f"/c/rake-leaves/upload-url?{_signed()}", json={"content_type": "text/html"})
+    assert r.status_code == 415
+
+
+def test_upload_url_is_locked_down(monkeypatch, tmp_path, fake_aws):
+    _secrets(monkeypatch, tmp_path)
+    r = client.post(f"/c/rake-leaves/upload-url?{_signed()}", json={"content_type": "image/jpeg"})
+    assert r.status_code == 200
+    body = r.json()
+    assert "say-when-test-photos" in body["url"]
+    assert body["key"].startswith("photos/rake-leaves/") and body["key"].endswith(".jpg")
+    assert body["fields"]["key"] == body["key"]
+
+    # Decode the signed policy S3 will enforce and check every rule is in it.
+    policy = json.loads(base64.b64decode(body["fields"]["policy"]))
+    conditions = policy["conditions"]
+    assert {"key": body["key"]} in conditions              # exact key, not a prefix
+    assert {"Content-Type": "image/jpeg"} in conditions    # images only
+    assert ["content-length-range", 1, MAX_PHOTO_BYTES] in conditions  # 10 MB max
